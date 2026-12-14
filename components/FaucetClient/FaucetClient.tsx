@@ -6,10 +6,12 @@ export function FaucetClient({
   balance,
   address,
   transactions = [],
+  payoutIntervalMs,
 }: {
   balance: number;
   address: string;
   transactions: any[];
+  payoutIntervalMs?: number;
 }) {
   return (
     <div className="gap-2 p-8 mx-auto md:h-full md:items-center md:justify-center md:flex-row md:flex max-w-7xl">
@@ -19,6 +21,7 @@ export function FaucetClient({
             balance,
             address,
             transactions,
+            payoutIntervalMs,
           }}
         />
       </div>

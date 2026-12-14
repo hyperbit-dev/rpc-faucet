@@ -4,10 +4,8 @@ import Image from "next/image";
 import { useId, useRef, useState } from "react";
 import ReCAPTCHA from "react-google-recaptcha";
 import { FormProvider, useForm } from "react-hook-form";
+import { useQueryClient } from "@tanstack/react-query";
 import { FaucetSchema } from "./schema";
-import { QueryClient } from "@tanstack/react-query";
-
-const PAYOUT_INTERVAL = process.env.PAYOUT_INTERVAL;
 
 export function FaucetForm({
   faucet,
@@ -16,6 +14,7 @@ export function FaucetForm({
     balance: number;
     address: string;
     transactions: any[];
+    payoutIntervalMs?: number;
   };
 }) {
   const form = useForm({
@@ -25,9 +24,12 @@ export function FaucetForm({
   const address = form.watch("address");
   const addressId = useId();
 
-  const [transactions, setTransactions] = useState<unknown[]>([]);
+  const [transactions, setTransactions] = useState<
+    { transactionId: string; amount: number }[]
+  >([]);
   const [errorResponse, setErrorResponse] = useState<string | undefined>();
   const recaptchaRef = useRef();
+  const queryClient = useQueryClient();
 
   function handleCopy(txid: string) {
     navigator.clipboard.writeText(txid);
@@ -50,7 +52,6 @@ export function FaucetForm({
       if (response.ok) {
         const result = await response.json();
         setTransactions((prev) => [...prev, result]);
-        const queryClient = new QueryClient();
         queryClient.invalidateQueries({ queryKey: ["faucet"] });
       } else {
         const error = await response.json();
@@ -98,7 +99,10 @@ export function FaucetForm({
             <p className="text-sm">
               Earn free <b>TESTNET</b>{" "}
               {process.env.NEXT_PUBLIC_BLOCKCHAIN_NAME!.toLowerCase()} every{" "}
-              {Number(PAYOUT_INTERVAL) / 60 / 1000} hours
+              {Math.round(
+                (faucet.payoutIntervalMs ?? 24 * 60 * 60 * 1000) / 3_600_000
+              )}{" "}
+              hours
             </p>
             <div className="text-sm">Faucet Balance: {faucet.balance}</div>
           </div>
@@ -160,9 +164,9 @@ export function FaucetForm({
             {errorResponse}
           </div>
         ) : undefined}
-        {transactions.slice(-3).map((tx: any) => (
+        {transactions.slice(-3).map((tx) => (
           <div
-            key={tx.id}
+            key={tx.transactionId}
             className="flex items-center justify-between w-full gap-1 p-2 mt-2 text-sm bg-blue-100 border border-blue-200 rounded"
           >
             <span>

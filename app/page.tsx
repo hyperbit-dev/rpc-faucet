@@ -22,6 +22,7 @@ export default function Home() {
       balance={getFaucetQuery.data?.balance}
       address={getFaucetQuery.data?.address}
       transactions={getFaucetQuery.data?.transactions}
+      payoutIntervalMs={getFaucetQuery.data?.payoutIntervalMs}
     />
   );
 }

@@ -1,94 +1,106 @@
-import { getFaucet } from "@/utils/faucet";
-import rpcClient from "@/utils/rpc";
-import { headers } from "next/headers";
+import { findFaucetRecord, recordPayout } from "@/utils/faucet";
+import rpcClient, { rpcFailureMessage } from "@/utils/rpc";
 import { NextRequest } from "next/server";
-import { v4 as uuidv4 } from "uuid";
 
 const PAYOUT_AMOUNT = Number(process.env.PAYOUT_AMOUNT ?? 0);
 const PAYOUT_LIMIT = Number(process.env.PAYOUT_LIMIT ?? 0);
-const PAYOUT_INTERVAL = Number(process.env.PAYOUT_INTERVAL ?? 0);
+const PAYOUT_WINDOW_MS = Number(
+  process.env.PAYOUT_INTERVAL ?? 24 * 60 * 60 * 1000
+);
+const WINDOW_TTL_SECONDS = Math.max(1, Math.ceil(PAYOUT_WINDOW_MS / 1000));
+
+function clientIpAddress(req: NextRequest): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  return (
+    forwarded?.split(",")[0]?.trim() ||
+    req.ip ||
+    req.headers.get("x-real-ip") ||
+    // Shared bucket for clients with no IP headers: rate limiting still
+    // applies, it just applies collectively.
+    "unknown"
+  );
+}
 
 export async function POST(req: NextRequest) {
-  const { address, captcha } = await req.json();
-
-  if (!address || !captcha) {
+  let address: unknown;
+  let captcha: unknown;
+  try {
+    ({ address, captcha } = await req.json());
+  } catch {
     return Response.json(
-      {
-        message: "Unproccesable request, please provide the required fields",
-      },
+      { message: "Unprocessable request, invalid JSON body" },
       { status: 422 }
     );
   }
 
-  // uuidv4 for localhost
-  const ipAddress =
-    req.ip ||
-    req.headers.get("x-real-ip") ||
-    headers().get("x-real-ip") ||
-    uuidv4();
-  const redisUser = await getFaucet({
-    ipAddress: ipAddress!,
-    amount: PAYOUT_AMOUNT,
-  });
-
-  if (redisUser && (Number(redisUser.amount) ?? 0) >= PAYOUT_LIMIT) {
-    const totalMinutes = PAYOUT_INTERVAL ?? 24 * 60 * 1000;
-    const currentMinutes = totalMinutes - (redisUser.time as number);
-    const currentHours = currentMinutes / 60 / 1000;
+  if (
+    typeof address !== "string" ||
+    !address ||
+    typeof captcha !== "string" ||
+    !captcha
+  ) {
     return Response.json(
-      {
-        message: `Limit reached. Please come back in ${Math.floor(
-          currentHours
-        )} hours.`,
-      },
+      { message: "Unprocessable request, please provide the required fields" },
+      { status: 422 }
+    );
+  }
+
+  if (!PAYOUT_AMOUNT || !PAYOUT_LIMIT || !PAYOUT_WINDOW_MS) {
+    return Response.json(
+      { message: "Faucet is not configured" },
+      { status: 500 }
+    );
+  }
+
+  const ipAddress = clientIpAddress(req);
+  const record = await findFaucetRecord(ipAddress);
+
+  if (record && Number(record.amount) >= PAYOUT_LIMIT) {
+    const windowEndsAt = Number(record.windowStart) + PAYOUT_WINDOW_MS;
+    const hoursLeft = Math.max(
+      1,
+      Math.ceil((windowEndsAt - Date.now()) / 3_600_000)
+    );
+    return Response.json(
+      { message: `Limit reached. Please come back in ${hoursLeft} hours.` },
       { status: 400 }
     );
   }
 
   try {
-    // Ping the google recaptcha verify API to verify the captcha code you received
-    const recaptchaResponse = await fetch(
-      `https://www.google.com/recaptcha/api/siteverify?secret=${process.env.RECAPTCHA_SECRET_KEY}&response=${captcha}`,
-      {
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-        },
-        method: "POST",
-      }
-    );
+    const captchaValidation = await fetch(
+      `https://www.google.com/recaptcha/api/siteverify?secret=${process.env.RECAPTCHA_SECRET_KEY}&response=${encodeURIComponent(captcha)}`,
+      { method: "POST" }
+    ).then((res) => res.json());
 
-    const captchaValidation = await recaptchaResponse.json();
-    if (captchaValidation.success) {
-      const redisAmount = redisUser?.amount
-        ? Number(redisUser.amount)
-        : PAYOUT_AMOUNT;
-      const reqAmount =
-        PAYOUT_AMOUNT + redisAmount <= PAYOUT_LIMIT
-          ? PAYOUT_AMOUNT
-          : PAYOUT_LIMIT - redisAmount;
-      const response: any = await rpcClient.request("sendtoaddress", {
-        address,
-        amount: reqAmount,
-      });
-
-      if (response?.code === 500) {
-        return Response.json({ message: response.message }, { status: 500 });
-      }
-
+    if (!captchaValidation.success) {
       return Response.json(
-        {
-          transactionId: response,
-          amount: PAYOUT_AMOUNT,
-        },
-        { status: 200 }
+        { message: "Unprocessable request, invalid captcha code" },
+        { status: 422 }
       );
     }
 
-    return Response.json(
-      { message: "Unproccesable request, Invalid captcha code" },
-      { status: 422 }
-    );
+    const paid = record
+      ? Math.min(PAYOUT_AMOUNT, PAYOUT_LIMIT - Number(record.amount))
+      : PAYOUT_AMOUNT;
+
+    const result = await rpcClient.request("sendtoaddress", {
+      address,
+      amount: paid,
+    });
+    const failure = rpcFailureMessage(result);
+    if (failure) {
+      return Response.json({ message: failure }, { status: 500 });
+    }
+
+    await recordPayout(ipAddress, paid, WINDOW_TTL_SECONDS);
+
+    return Response.json({ transactionId: result, amount: paid }, { status: 200 });
   } catch (e) {
-    return Response.json({ message: (e as Error).message }, { status: 500 });
+    console.error("Faucet payout failed:", e);
+    return Response.json(
+      { message: e instanceof Error ? e.message : "Payout failed" },
+      { status: 500 }
+    );
   }
 }

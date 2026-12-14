@@ -1,72 +1,55 @@
 import { Entity, EntityId } from "redis-om";
 import getRedisFaucet from "./redis";
 
-async function findInCache(ipAddress: string) {
-  const faucetRepository = await getRedisFaucet();
-  const faucetId = process.env.REDIS_FAUCET_ID!;
+const FAUCET_ID = process.env.REDIS_FAUCET_ID;
 
-  return faucetRepository
+function assertConfigured() {
+  if (!FAUCET_ID) {
+    throw new Error("REDIS_FAUCET_ID is not configured");
+  }
+}
+
+export async function findFaucetRecord(ipAddress: string): Promise<Entity | null> {
+  assertConfigured();
+  const repository = await getRedisFaucet();
+  return repository
     .search()
     .where("ipAddress")
     .equals(ipAddress)
     .and("faucetId")
-    .equals(faucetId)
+    .equals(FAUCET_ID!)
     .return.first();
 }
 
-async function storeInCache(data: Entity): Promise<Entity> {
-  const faucetRepository = await getRedisFaucet();
-  if (data[EntityId]) {
-    await faucetRepository.save(data);
-    return data;
-  } else {
-    const faucet = await faucetRepository.save({
-      ipAddress: data.ipAddress,
-      amount: data.amount,
-      count: data.count,
-      time: data.time,
-    });
+/**
+ * Adds a completed payout to the IP's rate-limit record.
+ *
+ * The first payout opens a fixed window (`windowStart` = now, TTL =
+ * `ttlSeconds`); later payouts inside the window only increase `amount`.
+ * The window is not extended by subsequent payouts, so the record expires
+ * on schedule and the IP starts fresh.
+ */
+export async function recordPayout(
+  ipAddress: string,
+  amount: number,
+  ttlSeconds: number
+) {
+  assertConfigured();
+  const repository = await getRedisFaucet();
+  const existing = await findFaucetRecord(ipAddress);
 
-    const ttlInSeconds = 24 * 60 * 60; // 24 hours
-    const id = faucet[EntityId] as string;
-
-    await faucetRepository.expire(id, ttlInSeconds);
-    return faucet;
-  }
-}
-
-export async function getFaucet({
-  ipAddress,
-  amount,
-}: {
-  ipAddress: string;
-  amount: number | string;
-}): Promise<Entity> {
-  const start = Date.now();
-  const redisFaucet = await findInCache(ipAddress);
-
-  if (redisFaucet) {
-    redisFaucet.amount = Number(redisFaucet.amount) + Number(amount);
-    await storeInCache(redisFaucet);
-
-    return {
-      faucet: redisFaucet,
-      cached: true,
-      time: Date.now() - start,
-    };
+  if (existing) {
+    existing.amount = Number(existing.amount) + amount;
+    await repository.save(existing);
+    return existing;
   }
 
-  const faucetData = {
+  const created = await repository.save({
     ipAddress,
+    faucetId: FAUCET_ID,
+    windowStart: Date.now(),
     amount,
-    time: Date.now() - start,
-  };
-
-  const data = await storeInCache(faucetData);
-
-  return {
-    faucet: faucetData,
-    cached: false,
-    time: data.time,
-  };
+  });
+  await repository.expire(created[EntityId] as string, ttlSeconds);
+  return created;
 }
